@@ -1532,11 +1532,31 @@
     oc exec deployment/showroom -n {{ showroom_namespace }} -c content -- bash -c '
     cd /showroom/repo && npx antora default-site.yml'
   register: antora_build_result
+  retries: 3
+  delay: 15
+  until: antora_build_result is succeeded
   when: enable_workshop_cli_tools | default(true) | bool
 
 - name: Display Antora build output
   debug:
     msg: "{{ antora_build_result.stdout_lines | default([]) }}"
+  when: enable_workshop_cli_tools | default(true) | bool
+
+# A kube-apiserver revision rollout (e.g. routine cert rotation) can take several
+# minutes per control-plane node and makes oc exec/cp fail with "connection refused"
+# even though nothing is actually broken. Confirmed in job_400867 (cluster-vqmsh):
+# the rebuild step above and/or the copy step below can land mid-rollout. Wait for
+# the kube-apiserver ClusterOperator to settle before touching the cluster again.
+- name: Wait for the API and control plane to be stable before copying the built site
+  shell: |
+    available=$(oc get co kube-apiserver -o jsonpath='{.status.conditions[?(@.type=="Available")].status}') || exit 1
+    progressing=$(oc get co kube-apiserver -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}') || exit 1
+    degraded=$(oc get co kube-apiserver -o jsonpath='{.status.conditions[?(@.type=="Degraded")].status}') || exit 1
+    test "$available" = "True" && test "$progressing" = "False" && test "$degraded" = "False"
+  register: api_stable_result
+  retries: 50
+  delay: 15
+  until: api_stable_result.rc == 0
   when: enable_workshop_cli_tools | default(true) | bool
 
 - name: Copy built site to served location (preserve showroom panel app)
@@ -1549,6 +1569,9 @@
     cp /tmp/showroom-ui-config-backup.yml /showroom/www/ui-config.yml 2>/dev/null
     echo "Copied Antora output while preserving showroom panel app"'
   register: copy_site_result
+  retries: 5
+  delay: 15
+  until: copy_site_result is succeeded
   when: enable_workshop_cli_tools | default(true) | bool
 
 - name: Resolve DOMAIN variable in ui-config.yml
